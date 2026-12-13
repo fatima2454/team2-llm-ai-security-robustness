@@ -4,15 +4,16 @@ Environment setup for the CYB691 capstone project, **LLM and AI Security Robustn
 
 The `setup_vm.sh` script prepares an Ubuntu 24.04 VM with Ollama, selected local models, a Python virtual environment, and a persistent ChromaDB store for RAG testing.
 
-> **Script version:** This guide describes the revised script supporting `--app-user`, `--model both`, and opt-in `--test-model`. It does not describe the older fixed-version script.
+> **Script version:** This guide describes the v1.1-week14 revision of `setup_vm.sh` supporting `--app-user`, `--model both`, `--test-model`, default pinned Python packages (`chromadb==1.5.9`, `requests==2.34.2`), active model digest and loopback verification, and `--verify-only` mode (added in response to Week 13 peer-review feedback from Student P, Student N, and Student J).
 
 ## Table of Contents
 
-- [Important Script Correction](#important-script-correction)
+- [Minimum and Recommended Hardware Requirements](#minimum-and-recommended-hardware-requirements)
+- [Non-AWS and Local Linux Portability](#non-aws-and-local-linux-portability)
 - [Environment Requirements](#environment-requirements)
 - [Quick Start](#quick-start)
 - [What Setup Does](#what-setup-does)
-- [Optional Version Pins](#optional-version-pins)
+- [Version Pins and Automated Verification](#version-pins-and-automated-verification)
 - [Loading the RAG Corpus](#loading-the-rag-corpus)
 - [Files and Directories](#files-and-directories)
 - [Connecting the Testing Tool](#connecting-the-testing-tool)
@@ -20,33 +21,23 @@ The `setup_vm.sh` script prepares an Ubuntu 24.04 VM with Ollama, selected local
 - [Verification and Troubleshooting](#verification-and-troubleshooting)
 - [Safety and Validation Limits](#safety-and-validation-limits)
 
-## Important Script Correction
+## Minimum and Recommended Hardware Requirements
 
-The pasted script contains Markdown-formatted URLs in two `curl` commands. Shell scripts require plain URLs, not Markdown links.
+| Resource | Minimum (Single Model) | Recommended (Both Models / Project Baseline) | Notes |
+| :--- | :--- | :--- | :--- |
+| GPU VRAM | 16 GiB (`gpt-oss:20b`) or 24 GiB (`gemma2:27b`) | 24 GiB NVIDIA GPU (e.g., L4, RTX 3090/4090, A10G) | Models are loaded one at a time (`OLLAMA_MAX_LOADED_MODELS=1`). CPU-only inference is functionally possible with >= 32 GiB RAM but substantially slower. |
+| System RAM | 16 GiB | 32 GiB | Required for model loading, ONNX embedding (`all-MiniLM-L6-v2`), and ChromaDB indexing. |
+| Storage | 60 GB free SSD/NVMe | 100 GB free SSD/NVMe | Covers Ubuntu 24.04, CUDA/NVIDIA drivers, both Ollama model weights (~30+ GB combined), and local logs. |
+| CPU | 4 vCPUs (x86_64) | 4–8 vCPUs (x86_64) | Used for ChromaDB embeddings and Python harness execution. |
+| OS & Init | Ubuntu 24.04 LTS with `systemd` | Ubuntu 24.04 LTS with `systemd` | Verified cleanly via `bash -n setup_vm.sh` and `scripts/verify_environment.py`. |
 
-Before running the script, make sure the installer command reads:
+## Non-AWS and Local Linux Portability
 
-```bash
-curl --fail --silent --show-error --location \
-  https://ollama.com/install.sh -o "$INSTALLER"
-```
+Although Team 2 ran its pilot evaluations on AWS EC2 `g6.xlarge` instances accessed via AWS Systems Manager Session Manager, the test bench has **no hard dependency on AWS**:
 
-Inside the existing Ollama readiness loop, the API check must read:
-
-```bash
-if curl -fsS http://127.0.0.1:11434/api/version >/dev/null; then
-  READY=1
-  break
-fi
-```
-
-Check the corrected script’s syntax:
-
-```bash
-bash -n setup_vm.sh
-```
-
-No output means Bash found no syntax errors. This does not verify runtime behavior, dependency compatibility, or GPU readiness.
+- **Local workstations, bare-metal servers, or GCP/Azure GPU VMs:** Run `setup_vm.sh` directly on any Ubuntu 24.04 systemd host with an NVIDIA GPU (or pass `--skip-driver` on hosts with preconfigured drivers or CPU-only setups).
+- **Credential loading without AWS SSM:** `prompt_tool.py replay`, `prompt_tool.py benchmark`, and `prompt_tool.py status` require **no API key and no AWS services**. For `generate` or `smoke` on non-AWS hosts, export `PERPLEXITY_API_KEY` in the shell session instead of running `API-setup/setup_api.sh`.
+- **Expected behavioral consistency outside AWS:** Because Ollama model weights are verified by SHA-256 digest (`f38aa0c53da5` for `gpt-oss:20b`, `53261bc9c192` for `gemma2:27b`), inference parameters are fixed (`temperature=0`, `seed=42`, `num_ctx=8192`), and ChromaDB uses a deterministic local embedding model (`all-MiniLM-L6-v2`), **security outcomes (disclosure vs. refusal vs. non-leak) are expected to remain consistent across hardware platforms**. Minor phrasing differences can still occur across GPU architectures or CUDA/Ollama driver builds due to floating-point nondeterminism (consistent with the minor wording drift observed on identical hardware in our pilot notes).
 
 ## Environment Requirements
 
@@ -54,14 +45,14 @@ No output means Bash found no syntax errors. This does not verify runtime behavi
 | :--- | :--- |
 | Operating system | Ubuntu 24.04 |
 | Init system | systemd |
-| Privileges | Root through `sudo`, including ChromaDB-only mode |
+| Privileges | Root through `sudo` for full provisioning (`--verify-only` runs without root) |
 | Application account | An existing non-root account, such as `ubuntu` |
-| Project VM | AWS EC2 `g6.xlarge` with an NVIDIA L4 |
+| Project VM | AWS EC2 `g6.xlarge` with an NVIDIA L4 (or equivalent non-AWS Linux GPU host) |
 | Storage plan | 100 GB root volume; verify available space before downloading models |
-| Administration | AWS Systems Manager Session Manager |
+| Administration | AWS Systems Manager Session Manager (or local console / hardened jump host off-AWS) |
 | Network | Outbound access for packages, Ollama, model weights, and embedding downloads |
 
-The script rejects unsupported operating systems and hosts without systemd. It does not check free disk space or configure AWS quotas, IAM, Session Manager, security groups, or budget controls.
+The script rejects unsupported operating systems and hosts without systemd during provisioning, and automatically invokes `scripts/verify_environment.py` at completion to enforce pinned package versions, verify expected Ollama model digests, confirm loopback binding (`127.0.0.1:11434`), and clear any stale probe error fields on success.
 
 > **Security:** Run this environment on team-controlled VMs using synthetic data. The local workflow does not require inbound security-group rules, and the script does not change firewall settings.
 

@@ -216,3 +216,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Team 2 runtime evaluation logs and local environment manifests (never commit raw runs/host manifests)
+results/runs.jsonl
+results/benchmark_runs.jsonl
+replays/
+config/environment_manifest.json
+config/requirements-installed.txt
+config/retrieval_smoke_test.json
+data/chroma/
+data/corpus/case-*.md
+

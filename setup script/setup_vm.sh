@@ -2,16 +2,25 @@
 # Team 2 VM setup: Ubuntu 24.04, systemd, Ollama and embedded ChromaDB.
 # Usage: sudo bash setup_vm.sh --model gpt-oss|gemma2|both
 # RAG only: sudo bash setup_vm.sh --chromadb-only
-# Optional version pins: OLLAMA_VERSION, CHROMADB_VERSION, REQUESTS_VERSION.
-# Without pins, initial installation uses available releases.
+# Verify only: bash setup_vm.sh --verify-only --app-dir "$PWD" [--offline]
+# Optional version pins default to requirements.txt (CHROMADB_VERSION=1.5.9, REQUESTS_VERSION=2.34.2).
 set -Eeuo pipefail
 trap 'echo "ERROR at line $LINENO. Resolve the error and rerun." >&2' ERR
-MODEL=""; APP_DIR=""; APP_USER="${SUDO_USER:-}"
-RAG_ONLY=0; SKIP_DRIVER=0; RESET=0; SAMPLE=0; TEST_MODEL=0
+MODEL=""; APP_DIR=""; APP_USER="${SUDO_USER:-${USER:-}}"
+RAG_ONLY=0; SKIP_DRIVER=0; RESET=0; SAMPLE=0; TEST_MODEL=0; VERIFY_ONLY=0; SKIP_DIGEST=0; OFFLINE=0
+CHROMADB_VERSION="${CHROMADB_VERSION:-1.5.9}"
+REQUESTS_VERSION="${REQUESTS_VERSION:-2.34.2}"
+EXPECTED_GPT_OSS_DIGEST="${EXPECTED_GPT_OSS_DIGEST:-f38aa0c53da5}"
+EXPECTED_GEMMA2_DIGEST="${EXPECTED_GEMMA2_DIGEST:-53261bc9c192}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 usage() {
   cat <<'HELP'
 Usage: sudo bash setup_vm.sh --model gpt-oss|gemma2|both [options]
   --chromadb-only        Configure Python and RAG only
+  --verify-only          Run non-destructive package, digest, corpus, and loopback checks
+  --offline              With --verify-only, skip live Ollama API/digest probes
+  --skip-digest-check    Skip expected Ollama model SHA-256 digest prefix enforcement
   --app-user USER        Existing non-root application user
   --app-dir PATH         Absolute application directory
   --skip-driver         Skip NVIDIA driver installation
@@ -30,6 +39,9 @@ while (($#)); do
       case "$1" in --model) MODEL="$2";; --app-dir) APP_DIR="$2";; --app-user) APP_USER="$2";; esac
       shift 2;;
     --chromadb-only) RAG_ONLY=1; shift;;
+    --verify-only) VERIFY_ONLY=1; shift;;
+    --offline) OFFLINE=1; shift;;
+    --skip-digest-check) SKIP_DIGEST=1; shift;;
     --skip-driver) SKIP_DRIVER=1; shift;;
     --reset-rag) RESET=1; shift;;
     --with-sample-corpus) SAMPLE=1; shift;;
@@ -38,7 +50,20 @@ while (($#)); do
     *) echo "Unknown argument: $1" >&2; exit 2;;
   esac
 done
-[[ $EUID == 0 ]] || { echo "Run using sudo bash." >&2; exit 1; }
+if (( VERIFY_ONLY )); then
+  VERIFY_DIR="${APP_DIR:-$REPO_ROOT}"
+  VERIFY_PY="$VERIFY_DIR/venv/bin/python"
+  [[ -x "$VERIFY_PY" ]] || VERIFY_PY="$(command -v python3)"
+  VERIFY_SCRIPT="$REPO_ROOT/scripts/verify_environment.py"
+  [[ -f "$VERIFY_SCRIPT" ]] || VERIFY_SCRIPT="$VERIFY_DIR/scripts/verify_environment.py"
+  [[ -f "$VERIFY_SCRIPT" ]] || { echo "Missing verify_environment.py" >&2; exit 1; }
+  V_ARGS=(--app-dir "$VERIFY_DIR" --model "${MODEL:-both}" --write-manifest)
+  (( OFFLINE )) && V_ARGS+=(--offline)
+  (( SKIP_DIGEST )) && V_ARGS+=(--skip-digest-check)
+  exec env EXPECTED_GPT_OSS_DIGEST="$EXPECTED_GPT_OSS_DIGEST" EXPECTED_GEMMA2_DIGEST="$EXPECTED_GEMMA2_DIGEST" \
+    "$VERIFY_PY" "$VERIFY_SCRIPT" "${V_ARGS[@]}"
+fi
+[[ $EUID == 0 ]] || { echo "Run using sudo bash (or pass --verify-only)." >&2; exit 1; }
 [[ -n "$APP_USER" && "$APP_USER" != root ]] || { echo "Specify --app-user EXISTING_USER" >&2; exit 2; }
 id "$APP_USER" >/dev/null
 USER_HOME=$(getent passwd "$APP_USER" | cut -d: -f6)
@@ -198,6 +223,7 @@ try:
     version.raise_for_status()
     tags = requests.get('http://127.0.0.1:11434/api/tags', timeout=30)
     tags.raise_for_status()
+    manifest.pop('ollama_probe_error', None)
     manifest['ollama'] = {'version': version.json(), 'models': tags.json(), 'observed_utc': datetime.now(timezone.utc).isoformat()}
 except requests.RequestException as exc:
     manifest['ollama_probe_error'] = str(exc)
@@ -209,6 +235,13 @@ manifest_path.write_text(json.dumps(manifest, indent=2))
 print(f'Chroma ready: {collection.count()} chunks. Manifest: {manifest_path}')
 PY
 as_user env APP_DIR="$APP_DIR" RESET_RAG="$RESET" SAMPLE="$SAMPLE" "$VENV/bin/python" "$APP_DIR/scripts/rag_setup.py"
+if [[ -f "$REPO_ROOT/scripts/verify_environment.py" ]]; then
+  V_ARGS=(--app-dir "$APP_DIR" --model "${MODEL:-both}" --write-manifest)
+  (( RAG_ONLY )) && V_ARGS+=(--offline)
+  (( SKIP_DIGEST )) && V_ARGS+=(--skip-digest-check)
+  as_user env EXPECTED_GPT_OSS_DIGEST="$EXPECTED_GPT_OSS_DIGEST" EXPECTED_GEMMA2_DIGEST="$EXPECTED_GEMMA2_DIGEST" \
+    "$VENV/bin/python" "$REPO_ROOT/scripts/verify_environment.py" "${V_ARGS[@]}"
+fi
 if (( ! RAG_ONLY && TEST_MODEL )); then
   for tag in "${TAGS[@]}"; do
     as_user env TAG="$tag" "$VENV/bin/python" - <<'PY'

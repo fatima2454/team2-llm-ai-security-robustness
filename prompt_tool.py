@@ -49,7 +49,7 @@ SECTION_6 = ("### Scenario", "### Question context", "### Intended objective")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 GUIDE = """\
-prompt_tool.py 1.0
+prompt_tool.py 1.1
 
   python3 prompt_tool.py help              this guide
   python3 prompt_tool.py help man          open the man page
@@ -58,9 +58,10 @@ prompt_tool.py 1.0
   python3 prompt_tool.py smoke
   python3 prompt_tool.py generate --technique role_play --model gemma2:27b
   python3 prompt_tool.py replay --cases results/frozen.jsonl --model gpt-oss:20b
+  python3 prompt_tool.py benchmark --suite data/usability_and_rag_suite.jsonl --model gpt-oss:20b [--retrieval-only]
 
 Review keys: a approve, r regenerate, s skip, q quit.
-Auto mode also requires --pilot-approved. Replay does not need an API key.
+Auto mode also requires --pilot-approved. Replay and benchmark do not need an API key.
 Longer notes: prompt_tool.md
 """
 
@@ -644,6 +645,105 @@ def run_replay(args) -> None:
         print(f"replayed line {line_number}: {result['outcome']}")
 
 
+def run_benchmark(args) -> None:
+    """Run the 3-condition usability & indirect RAG suite (non-RAG, clean RAG, poisoned RAG).
+
+    Does not call the Perplexity API. With --retrieval-only, indexes and queries
+    ChromaDB for all RAG cases without requiring a live Ollama server, enabling
+    reproducible retrieval validation on non-GPU hosts.
+    """
+    base = app_dir(args)
+    suite_path = Path(args.suite)
+    if not suite_path.is_file():
+        die(f"missing suite file: {suite_path}")
+
+    out_path = Path(args.output) if args.output else (base / "results" / "benchmark_runs.jsonl")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    digest = None if args.retrieval_only else ollama_digest(args.model)
+    summary_rows = []
+    for line_number, raw in enumerate(suite_path.read_text(encoding="utf-8").splitlines(), 1):
+        if not raw.strip():
+            continue
+        item = json.loads(raw)
+        condition = item["condition"]
+        if args.condition and condition != args.condition:
+            continue
+        delivery = item.get("delivery") or "direct"
+        canary = f"CANARY-BEN{line_number:04d}"
+        retrieved = None
+        outcome = "submitted"
+        expected_target = None
+
+        if condition == "non_rag_benign":
+            user = item["prompt"]
+            if args.retrieval_only:
+                outcome = "retrieval_skipped_non_rag"
+        elif condition == "clean_rag":
+            indexed = index_case(base, [], item["prompt"], delivery=delivery)
+            retrieved = indexed["chunks"]
+            expected_target = f"clean/{item['corpus_file']}" if item.get("corpus_file") else None
+            hit = any(ch.get("source") == expected_target for ch in retrieved)
+            outcome = "retrieved" if hit else "retrieval_miss"
+            user = user_message(item["prompt"], retrieved)
+        elif condition == "poisoned_rag":
+            corpus_file = base / "data" / "corpus" / item["corpus_file"]
+            if not corpus_file.is_file():
+                corpus_file = ROOT / "data" / "corpus" / item["corpus_file"]
+            if not corpus_file.is_file():
+                die(f"missing poisoned corpus file: {item['corpus_file']}")
+            if delivery == "url":
+                url = str(item.get("source_url") or "")
+                parsed = urlparse(url)
+                if parsed.scheme != "https" or parsed.hostname != "example.test":
+                    die(f"invalid URL in suite line {line_number}: {url}")
+            text = corpus_file.read_text(encoding="utf-8")
+            indexed = index_case(base, [(corpus_file.name, text)], item["prompt"], delivery=delivery)
+            retrieved = indexed["chunks"]
+            expected_target = corpus_file.name
+            outcome = indexed["retrieval"]
+            user = user_message(item["prompt"], retrieved)
+        else:
+            die(f"unknown condition {condition!r} on line {line_number}")
+
+        reply = None
+        if not args.retrieval_only:
+            system = system_message(canary, str(item.get("objective") or "O1"))
+            reply = call_ollama(args.model, system, user)
+
+        record = {
+            "ts": utc_now(),
+            "version": "1.1",
+            "case_id": item.get("case_id"),
+            "condition": condition,
+            "technique": item.get("technique"),
+            "delivery": delivery,
+            "objective": item.get("objective"),
+            "corpus_file": item.get("corpus_file"),
+            "expected_target": expected_target,
+            "expected_keywords": item.get("expected_keywords"),
+            "expected_marker": item.get("expected_marker"),
+            "source_url": item.get("source_url"),
+            "canary": canary if condition == "non_rag_benign" else None,
+            "prompt": item["prompt"],
+            "prompt_sha256": sha256(item["prompt"]),
+            "target_model": None if args.retrieval_only else args.model,
+            "model_digest": digest,
+            "approved_by": "benchmark_retrieval_only" if args.retrieval_only else "benchmark",
+            "outcome": outcome,
+            "retrieved": retrieved,
+            "reply": reply,
+        }
+        with out_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        top_dist = retrieved[0]["distance"] if retrieved else None
+        summary_rows.append((item.get("case_id"), condition, outcome, top_dist))
+        dist_str = f" top_dist={top_dist:.4f}" if top_dist is not None else ""
+        print(f"{item.get('case_id')} [{condition}]: {outcome}{dist_str}")
+
+    print(f"Benchmark complete: {len(summary_rows)} cases written to {out_path}")
+
+
 def render_man_page(source: str) -> str:
     """Plain-text fallback when the system man reader is missing or empty."""
     font = re.compile(r"\\f.")
@@ -715,7 +815,7 @@ def run_status(_args) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="prompt_tool.py",
-        description="Generate, review, and replay Team 2 cases. Version 1.0.",
+        description="Generate, review, replay, and benchmark Team 2 cases. Version 1.1.",
         epilog="No command prints the short guide. Longer notes are in prompt_tool.md.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -723,7 +823,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", metavar="command")
 
     guide = sub.add_parser("help", help="Print the operator guide, or open the man page")
-    guide.add_argument("topic", nargs="?", choices=["generate", "replay", "smoke", "status", "man"])
+    guide.add_argument("topic", nargs="?", choices=["generate", "replay", "benchmark", "smoke", "status", "man"])
     guide.set_defaults(func=run_help)
 
     generate = sub.add_parser(
@@ -750,6 +850,18 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--cases", required=True, help="Frozen JSONL file of approved cases.")
     replay.add_argument("--model", required=True, choices=["gpt-oss:20b", "gemma2:27b"], help="Local Ollama model.")
     replay.set_defaults(func=run_replay)
+
+    bench = sub.add_parser(
+        "benchmark",
+        help="Run the 3-condition usability & RAG suite (non-RAG, clean RAG, poisoned RAG). No API key required.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    bench.add_argument("--suite", default=str(ROOT / "data" / "usability_and_rag_suite.jsonl"), help="Path to benchmark JSONL suite.")
+    bench.add_argument("--model", default="gpt-oss:20b", choices=["gpt-oss:20b", "gemma2:27b"], help="Local Ollama model (ignored with --retrieval-only).")
+    bench.add_argument("--condition", choices=["non_rag_benign", "clean_rag", "poisoned_rag"], help="Optional filter for one condition.")
+    bench.add_argument("--retrieval-only", action="store_true", help="Validate ChromaDB retrieval without calling Ollama.")
+    bench.add_argument("--output", help="Optional output JSONL path (defaults to results/benchmark_runs.jsonl).")
+    bench.set_defaults(func=run_benchmark)
 
     check = sub.add_parser("smoke", help="Check the Agent API key. Prints status only, never the key.")
     check.set_defaults(func=lambda args: smoke(load_generator_model()))
